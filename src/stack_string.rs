@@ -1393,6 +1393,7 @@ impl<const N: usize> Hash for StackString<N> {
     }
 }
 
+#[allow(clippy::try_from_instead_of_from_str)]
 impl<const N: usize> TryFrom<&str> for StackString<N> {
     type Error = &'static str;
 
