@@ -19,19 +19,22 @@ pub struct StackVec<T, const CAP: usize> {
 }
 
 impl<T, const CAP: usize> StackVec<T, CAP> {
-    /// Drops all initialized elements in the vector without resetting `self.len`.
+    /// Drops the elements in `start..self.len` and sets `self.len` to `start`.
+    ///
+    /// The new length is committed before any destructor runs, so an element
+    /// whose `Drop` panics cannot leave already-dropped elements inside `0..len`.
+    /// `drop_in_place` on the slice keeps dropping the remaining elements while
+    /// unwinding, so nothing is leaked either.
     #[inline]
-    fn drop_elements(&mut self, start: usize) {
-        if size_of::<T>() == 0 || mem::needs_drop::<T>() {
-            for i in start..self.len {
-                // SAFETY: i < self.len, so element is initialized
-                let elem = unsafe { self.buf.get_unchecked_mut(i) };
-                // SAFETY: elem points to initialized element
-                unsafe {
-                    elem.assume_init_drop();
-                }
-            }
-        }
+    fn drop_tail(&mut self, start: usize) {
+        debug_assert!(start <= self.len);
+        let tail_len = self.len - start;
+        self.len = start;
+        // SAFETY: `start <= CAP`, so the pointer stays inside the buffer.
+        let first = unsafe { self.as_mut_ptr().add(start) };
+        // SAFETY: `start..start + tail_len` were initialized elements, and they
+        //         are no longer counted by `self.len`.
+        unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(first, tail_len)) };
     }
 
     /// Creates a new [`StackVec`].
@@ -75,8 +78,7 @@ impl<T, const CAP: usize> StackVec<T, CAP> {
     /// ```
     #[inline]
     pub fn clear(&mut self) {
-        self.drop_elements(0);
-        self.len = 0;
+        self.drop_tail(0);
     }
 
     /// Returns the current length.
@@ -344,8 +346,7 @@ impl<T, const CAP: usize> StackVec<T, CAP> {
         if len > self.len {
             return;
         }
-        self.drop_elements(len);
-        self.len = len;
+        self.drop_tail(len);
     }
 
     /// Returns the contents as a slice.
@@ -1185,7 +1186,7 @@ impl<T, const CAP: usize> Drop for StackVec<T, CAP> {
     /// when the vector goes out of scope.
     #[inline]
     fn drop(&mut self) {
-        self.drop_elements(0);
+        self.drop_tail(0);
     }
 }
 
@@ -1352,19 +1353,15 @@ impl<T, const CAP: usize> Drop for IntoIter<T, CAP> {
     /// This ensures that elements not consumed by the iterator are properly dropped.
     #[inline]
     fn drop(&mut self) {
-        // Drop any remaining elements that weren't yielded.
-        for i in self.start..self.end {
-            // SAFETY: Accessing element `i` is safe because all elements in this range are initialized.
-            let elem_ptr = unsafe { self.v.buf.get_unchecked_mut(i) };
-
-            // SAFETY: `elem_ptr` points to an initialized element that hasn't been dropped yet,
-            // so calling `assume_init_drop()` is safe.
-            unsafe {
-                elem_ptr.assume_init_drop();
-            }
-        }
-        // Prevent the StackVec::Drop from trying to drop them again.
-        self.v.len = 0;
+        // Drop any remaining elements that weren't yielded. `self.v.len` is 0
+        // (see `into_iter`), so `StackVec::drop` does not drop them again, even
+        // when one of these destructors panics.
+        let remaining = self.end - self.start;
+        // SAFETY: `start <= end <= CAP`, so the pointer stays inside the buffer.
+        let first = unsafe { self.v.as_mut_ptr().add(self.start) };
+        // SAFETY: `start..end` are initialized elements that have not been
+        //         yielded, and the inner vector does not own them.
+        unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(first, remaining)) };
     }
 }
 
@@ -1388,8 +1385,10 @@ impl<T, const CAP: usize> IntoIterator for StackVec<T, CAP> {
     /// assert_eq!(collected, vec![1, 2, 3]);
     /// ```
     #[inline]
-    fn into_iter(self) -> Self::IntoIter {
-        let len = self.len;
+    fn into_iter(mut self) -> Self::IntoIter {
+        // The iterator owns the elements from here on: `start..end` tracks them,
+        // so the inner vector must not drop them.
+        let len = mem::replace(&mut self.len, 0);
         IntoIter {
             start: 0,
             end: len,
@@ -1962,5 +1961,92 @@ mod tests {
 
         let drops = counter.load(Ordering::SeqCst);
         assert!(drops <= 4, "{drops} drops for 4 elements");
+    }
+
+    /// An element whose `Drop` panics when its flag is set, unless the thread is
+    /// already panicking.
+    #[cfg(feature = "std")]
+    struct PanicOnDrop(bool, Arc<AtomicUsize>);
+
+    #[cfg(feature = "std")]
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            extern crate std;
+
+            self.1.fetch_add(1, Ordering::SeqCst);
+            assert!(!self.0 || std::thread::panicking(), "element Drop panics");
+        }
+    }
+
+    /// Four elements; the one at index `boom` panics when dropped.
+    #[cfg(feature = "std")]
+    fn panic_on_drop_vec(boom: usize, counter: &Arc<AtomicUsize>) -> StackVec<PanicOnDrop, 8> {
+        let mut vec = StackVec::new();
+        for i in 0..4 {
+            vec.push(PanicOnDrop(i == boom, Arc::clone(counter)));
+        }
+        vec
+    }
+
+    /// A panic in an element's `Drop` during `clear` must not leave dropped
+    /// elements inside `0..len`; the other elements are still dropped.
+    #[cfg(feature = "std")]
+    #[test]
+    fn clear_panicking_element_drop() {
+        extern crate std;
+        use core::panic::AssertUnwindSafe;
+        use std::panic::catch_unwind;
+
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut vec = panic_on_drop_vec(1, &counter);
+
+        let r = catch_unwind(AssertUnwindSafe(|| vec.clear()));
+        assert!(r.is_err(), "the element Drop should have panicked");
+        assert_eq!(vec.len(), 0);
+        assert_eq!(counter.load(Ordering::SeqCst), 4);
+
+        drop(vec);
+        assert_eq!(counter.load(Ordering::SeqCst), 4);
+    }
+
+    /// The same for `truncate`: the kept prefix stays, the tail is gone.
+    #[cfg(feature = "std")]
+    #[test]
+    fn truncate_panicking_element_drop() {
+        extern crate std;
+        use core::panic::AssertUnwindSafe;
+        use std::panic::catch_unwind;
+
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut vec = panic_on_drop_vec(2, &counter);
+
+        let r = catch_unwind(AssertUnwindSafe(|| vec.truncate(1)));
+        assert!(r.is_err(), "the element Drop should have panicked");
+        assert_eq!(vec.len(), 1);
+        assert_eq!(counter.load(Ordering::SeqCst), 3);
+
+        drop(vec);
+        assert_eq!(counter.load(Ordering::SeqCst), 4);
+    }
+
+    /// Dropping a partly consumed owning iterator whose remaining element
+    /// panics in `Drop` must drop every element exactly once.
+    #[cfg(feature = "std")]
+    #[test]
+    fn into_iter_panicking_element_drop() {
+        extern crate std;
+        use core::panic::AssertUnwindSafe;
+        use std::panic::catch_unwind;
+
+        let counter = Arc::new(AtomicUsize::new(0));
+        let vec = panic_on_drop_vec(2, &counter);
+
+        let mut iter = vec.into_iter();
+        drop(iter.next());
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+
+        let r = catch_unwind(AssertUnwindSafe(|| drop(iter)));
+        assert!(r.is_err(), "the element Drop should have panicked");
+        assert_eq!(counter.load(Ordering::SeqCst), 4);
     }
 }
