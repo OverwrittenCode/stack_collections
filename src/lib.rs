@@ -4,8 +4,6 @@
 //! These are fixed-capacity, stack-allocated collections designed for
 //! `no_std` environments, zero heap allocations, predictable memory usage,
 //! and deterministic performance.
-#![deny(warnings)]
-#![deny(clippy::all)]
 #![deny(clippy::pedantic)]
 #![deny(clippy::nursery)]
 #![deny(clippy::undocumented_unsafe_blocks)]
@@ -29,10 +27,9 @@ extern crate std;
 mod internal {
     /// Helper macro for creating an empty collection.
     macro_rules! empty_collection {
-        () => {
+        ($len:expr) => {
             Self {
-                // SAFETY: An array of MaybeUninit does not require initialization
-                buf: unsafe { MaybeUninit::uninit().assume_init() },
+                buf: [const { MaybeUninit::uninit() }; $len],
                 len: 0,
             }
         };

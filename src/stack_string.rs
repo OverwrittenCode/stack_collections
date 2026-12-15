@@ -45,7 +45,7 @@ impl<const N: usize> StackString<N> {
     #[must_use]
     #[inline]
     pub const fn new() -> Self {
-        empty_collection!()
+        empty_collection!(N)
     }
 
     /// Clears the string by setting `len = 0`.
@@ -875,7 +875,7 @@ impl<const N: usize> StackString<N> {
         try_brief: "Attempts to insert a `char` at `index`, shifting all elements after it",
         unchecked_brief_suffix: "without bound or capacity checking",
         ub_conditions: {
-            index > self.len() => "index out of bounds",
+            !self.as_str().is_char_boundary(index) => "index is out of bounds or not on a char boundary",
             self.len() + value.len_utf8() > N => "buffer capacity exceeded",
         },
         prefixes: {
@@ -983,7 +983,7 @@ impl<const N: usize> StackString<N> {
         try_brief: "Attempts to insert an ASCII character at `index`, shifting all elements after it",
         unchecked_brief_suffix: "without bound or capacity checking",
         ub_conditions: {
-            index > self.len() => "index out of bounds",
+            !self.as_str().is_char_boundary(index) => "index is out of bounds or not on a char boundary",
             self.is_full() => "buffer capacity exceeded",
         },
         prefixes: {
@@ -1098,7 +1098,7 @@ impl<const N: usize> StackString<N> {
         try_brief: "Attempts to insert a `str` at `index`, shifting all elements after it",
         unchecked_brief_suffix: "without bound or capacity checking",
         ub_conditions: {
-            index > self.len() => "index out of bounds",
+            !self.as_str().is_char_boundary(index) => "index is out of bounds or not on a char boundary",
             self.len() + string.len() > N => "buffer capacity exceeded",
         },
         prefixes: {
@@ -1518,17 +1518,21 @@ impl<const N: usize> Write for StackString<N> {
 
         let mut to_write = buf.len().min(available);
 
-        // Walk back to avoid splitting UTF-8 sequences
-        while to_write > 0 && (buf[to_write - 1] & 0b1100_0000) == 0b1000_0000 {
-            to_write -= 1;
+        // If the cut lands inside a multibyte sequence, back up to that sequence's start.
+        if to_write < buf.len() {
+            while to_write > 0 && (buf[to_write] & 0b1100_0000) == 0b1000_0000 {
+                to_write -= 1;
+            }
         }
 
         if to_write == 0 {
             return Ok(0);
         }
 
-        // Validate the bytes we're writing
-        str::from_utf8(&buf[..to_write]).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8"))?;
+        // Still required for soundness: the caller's bytes are untrusted.
+        if str::from_utf8(&buf[..to_write]).is_err() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8"));
+        }
 
         // SAFETY: self.len is within bounds and we have space for to_write bytes
         let dst = unsafe { self.as_mut_ptr().add(self.len) };
@@ -1608,5 +1612,107 @@ mod tests {
 
         assert_eq!(stack_string.pop(), '\u{f1}');
         assert_eq!(stack_string.len(), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "char boundary")]
+    fn insert_inside_char_panics() {
+        let mut s = StackString::<16>::try_from("\u{1F600}").unwrap();
+        s.insert(1, '\u{A1}');
+    }
+
+    #[test]
+    #[should_panic(expected = "char boundary")]
+    fn insert_str_inside_char_panics() {
+        let mut s = StackString::<16>::try_from("\u{1F600}").unwrap();
+        s.insert_str(2, "x");
+    }
+
+    #[test]
+    fn try_variants_reject_non_boundary() {
+        let mut s = StackString::<16>::try_from("\u{1F600}").unwrap();
+        assert!(s.try_insert(2, 'x').is_none());
+        assert!(s.try_insert_str(3, "x").is_none());
+        assert!(s.try_insert(5, 'x').is_none());
+        assert_eq!(s.len(), 4);
+        assert_eq!(s.pop(), '\u{1F600}');
+    }
+
+    #[test]
+    fn insert_at_boundaries_still_works() {
+        let mut s = StackString::<16>::try_from("\u{e9}").unwrap();
+        s.insert(0, 'a');
+        s.insert(3, 'z');
+        assert_eq!(s.as_str(), "a\u{e9}z");
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn write_never_splits_char() {
+        let mut s = StackString::<4>::new();
+        assert_eq!(s.write("a\u{e9}\u{20ac}".as_bytes()).unwrap(), 3);
+        assert_eq!(s.as_str(), "a\u{e9}");
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn push_pop_roundtrip_any_char() {
+        let c: char = kani::any();
+        let mut s = StackString::<4>::new();
+        s.push(c);
+        assert_eq!(s.len(), c.len_utf8());
+        let mut buf = [0_u8; 4];
+        let encoded = c.encode_utf8(&mut buf);
+        assert_eq!(s.as_str(), &*encoded);
+        assert_eq!(s.pop(), c);
+        assert!(s.is_empty());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn pop_decodes_two_chars() {
+        let a: char = kani::any();
+        let b: char = kani::any();
+        let mut s = StackString::<8>::new();
+        s.push(a);
+        s.push(b);
+        assert_eq!(s.pop(), b);
+        assert_eq!(s.pop(), a);
+        assert!(s.is_empty());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn try_insert_preserves_utf8() {
+        let a: char = kani::any();
+        let x: char = kani::any();
+        let idx: usize = kani::any();
+        let mut s = StackString::<8>::new();
+        s.push(a);
+        let before = s.len();
+        let res = s.try_insert(idx, x);
+        assert!(core::str::from_utf8(s.as_bytes()).is_ok());
+        let expected = (idx == 0 || idx == before) && before + x.len_utf8() <= 8;
+        assert_eq!(res.is_some(), expected);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn try_insert_str_preserves_utf8() {
+        let a: char = kani::any();
+        let idx: usize = kani::any();
+        let mut s = StackString::<8>::new();
+        s.push(a);
+        let before = s.len();
+        let payload = "\u{e9}";
+        let res = s.try_insert_str(idx, payload);
+        assert!(core::str::from_utf8(s.as_bytes()).is_ok());
+        let expected = (idx == 0 || idx == before) && before + payload.len() <= 8;
+        assert_eq!(res.is_some(), expected);
     }
 }
