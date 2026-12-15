@@ -218,8 +218,6 @@ jobs:
     name: Kani
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    env:
-      RUSTFLAGS: ""
     steps:
       - uses: actions/checkout@v4
 
