@@ -179,3 +179,48 @@ jobs:
         run: cargo miri test --all-features
         env:
           MIRIFLAGS: -Zmiri-strict-provenance
+
+  # Miri with Tree Borrows
+  miri-tree-borrows:
+    name: Miri (Tree Borrows)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@miri
+
+      - name: Setup Miri
+        run: cargo miri setup
+
+      - name: Test with Miri (Tree Borrows, all features)
+        run: cargo miri test --all-features
+        env:
+          MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-tree-borrows
+
+  # Longer differential fuzz run (the Miri jobs run a short version of the same tests)
+  differential:
+    name: Differential fuzz
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      FUZZ_SEEDS: "5000"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Run differential tests
+        run: cargo test --release --test differential
+
+  # Kani model checking of the bit-level logic and the vec operations
+  kani:
+    name: Kani
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RUSTFLAGS: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: model-checking/kani-github-action@v1

@@ -54,7 +54,7 @@ impl<T, const CAP: usize> StackVec<T, CAP> {
     #[must_use]
     #[inline]
     pub const fn new() -> Self {
-        empty_collection!()
+        empty_collection!(CAP)
     }
 
     /// Clears the vector, dropping all initialized elements if necessary,
@@ -1097,7 +1097,7 @@ impl<T: Clone, const CAP: usize> StackVec<T, CAP> {
         try_brief: "Attempts to extend the vector from a slice",
         unchecked_brief_suffix: "without capacity checking",
         ub_conditions: {
-            self.len() + slice.len() > CAP => "buffer capacity exceeded",
+            slice.len() > CAP - self.len() => "buffer capacity exceeded",
         },
         prefixes: {
             normal: {pub},
@@ -1107,21 +1107,12 @@ impl<T: Clone, const CAP: usize> StackVec<T, CAP> {
         unchecked_fn: extend_from_slice_unchecked,
         try_fn: try_extend_from_slice,
         body: {
-            if size_of::<T>() == 0 || mem::needs_drop::<T>() {
-                for item in slice {
-                    // SAFETY: Caller guarantees sufficient capacity
-                    unsafe {
-                        self.push_unchecked(item.clone());
-                    }
-                }
-            } else {
-                // SAFETY: Computing destination pointer at end of initialized elements
-                let dst = unsafe { self.as_mut_ptr().add(self.len) };
-                // SAFETY: Caller guarantees capacity; copying slice.len() elements
+            for item in slice {
+                let cloned = item.clone();
+                // SAFETY: caller guarantees `slice.len() <= CAP - self.len()`, so a slot is free
                 unsafe {
-                    ptr::copy_nonoverlapping(slice.as_ptr(), dst, slice.len());
+                    self.push_unchecked(cloned);
                 }
-                self.len += slice.len();
             }
         },
         examples: {
@@ -1594,20 +1585,8 @@ impl<T: Clone, const CAP: usize> Clone for StackVec<T, CAP> {
     #[inline]
     fn clone(&self) -> Self {
         let mut out = Self::new();
-        if size_of::<T>() == 0 || mem::needs_drop::<T>() {
-            for item in self {
-                // SAFETY: self.len <= CAP, so cloning all elements fits
-                unsafe { out.push_unchecked(item.clone()) }
-            }
-        } else {
-            let dst = out.as_mut_ptr();
-            let src = self.as_ptr();
-            // SAFETY: Copying self.len initialized elements; both have capacity CAP
-            unsafe {
-                ptr::copy_nonoverlapping(src, dst, self.len);
-            }
-            out.len = self.len;
-        }
+        // SAFETY: `self.len() <= CAP`, which is also `out`'s capacity, and `out` is empty
+        unsafe { out.extend_from_slice_unchecked(self.as_slice()) };
         out
     }
 }
@@ -1640,22 +1619,8 @@ impl<T: Clone, const CAP: usize> TryFrom<&[T]> for StackVec<T, CAP> {
         }
 
         let mut vec = Self::new();
-
-        if size_of::<T>() == 0 || mem::needs_drop::<T>() {
-            for item in slice {
-                // SAFETY: We verified slice.len() <= CAP
-                unsafe {
-                    vec.push_unchecked(item.clone());
-                }
-            }
-        } else {
-            // SAFETY: Copying slice.len() elements which we verified <= CAP
-            unsafe {
-                ptr::copy_nonoverlapping(slice.as_ptr(), vec.as_mut_ptr(), slice.len());
-            }
-            vec.len = slice.len();
-        }
-
+        // SAFETY: just checked `slice.len() <= CAP`, and `vec` is empty
+        unsafe { vec.extend_from_slice_unchecked(slice) };
         Ok(vec)
     }
 }
@@ -2048,5 +2013,158 @@ mod tests {
         let r = catch_unwind(AssertUnwindSafe(|| drop(iter)));
         assert!(r.is_err(), "the element Drop should have panicked");
         assert_eq!(counter.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn extend_from_slice_calls_clone() {
+        static CLONES: AtomicUsize = AtomicUsize::new(0);
+        struct Counted(u8);
+        impl Clone for Counted {
+            fn clone(&self) -> Self {
+                CLONES.fetch_add(1, Ordering::SeqCst);
+                Self(self.0)
+            }
+        }
+
+        let mut v = StackVec::<Counted, 4>::new();
+        v.extend_from_slice(&[Counted(1), Counted(2)]);
+        let w = v.clone();
+        assert_eq!(w.len(), 2);
+        assert_eq!(CLONES.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn zst_extend_overflow_is_rejected() {
+        let mut v = StackVec::<(), 8>::new();
+        v.push(());
+        let huge = [(); usize::MAX];
+        assert!(v.try_extend_from_slice(&huge).is_none());
+        assert_eq!(v.len(), 1);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn panicking_clone_in_extend_is_consistent() {
+        extern crate std;
+        use core::panic::AssertUnwindSafe;
+        use std::panic::catch_unwind;
+
+        struct Bomb(bool, Arc<AtomicUsize>);
+        impl Clone for Bomb {
+            fn clone(&self) -> Self {
+                assert!(!self.0, "clone panics");
+                Self(self.0, Arc::clone(&self.1))
+            }
+        }
+        impl Drop for Bomb {
+            fn drop(&mut self) {
+                self.1.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let counter = Arc::new(AtomicUsize::new(0));
+        let src = [
+            Bomb(false, Arc::clone(&counter)),
+            Bomb(false, Arc::clone(&counter)),
+            Bomb(true, Arc::clone(&counter)),
+        ];
+        let mut v = StackVec::<Bomb, 8>::new();
+        let r = catch_unwind(AssertUnwindSafe(|| v.extend_from_slice(&src)));
+        assert!(r.is_err());
+        assert_eq!(v.len(), 2);
+        drop(v);
+        assert_eq!(counter.load(Ordering::SeqCst), 2);
+        drop(src);
+        assert_eq!(counter.load(Ordering::SeqCst), 5);
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn ops_match_model() {
+        let mut v = StackVec::<u8, 4>::new();
+        let mut m = [0_u8; 4];
+        let mut n = 0_usize;
+
+        for _ in 0..4 {
+            let op: u8 = kani::any();
+            let i: usize = kani::any();
+            let x: u8 = kani::any();
+
+            match op % 6 {
+                0 => {
+                    let r = v.try_push(x);
+                    if n < 4 {
+                        assert!(r.is_some());
+                        m[n] = x;
+                        n += 1;
+                    } else {
+                        assert!(r.is_none());
+                    }
+                }
+                1 => {
+                    let r = v.try_pop();
+                    if n > 0 {
+                        n -= 1;
+                        assert_eq!(r, Some(m[n]));
+                    } else {
+                        assert_eq!(r, None);
+                    }
+                }
+                2 => {
+                    let r = v.try_insert(i, x);
+                    if i <= n && n < 4 {
+                        assert!(r.is_some());
+                        let mut j = n;
+                        while j > i {
+                            m[j] = m[j - 1];
+                            j -= 1;
+                        }
+                        m[i] = x;
+                        n += 1;
+                    } else {
+                        assert!(r.is_none());
+                    }
+                }
+                3 => {
+                    let r = v.try_remove(i);
+                    if i < n {
+                        assert_eq!(r, Some(m[i]));
+                        let mut j = i;
+                        while j + 1 < n {
+                            m[j] = m[j + 1];
+                            j += 1;
+                        }
+                        n -= 1;
+                    } else {
+                        assert_eq!(r, None);
+                    }
+                }
+                4 => {
+                    let r = v.try_swap_remove(i);
+                    if i < n {
+                        assert_eq!(r, Some(m[i]));
+                        n -= 1;
+                        m[i] = m[n];
+                    } else {
+                        assert_eq!(r, None);
+                    }
+                }
+                _ => {
+                    v.truncate(i);
+                    if i < n {
+                        n = i;
+                    }
+                }
+            }
+
+            assert!(v.len() <= 4);
+            assert_eq!(v.len(), n);
+            assert_eq!(v.as_slice(), &m[..n]);
+        }
     }
 }
