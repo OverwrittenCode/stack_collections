@@ -23,7 +23,7 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-stack_collections = "0.3.4"
+stack_collections = "0.3"
 ```
 
 ### StackString Example
